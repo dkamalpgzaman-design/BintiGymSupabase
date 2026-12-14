@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS public.businesses (
   organization_id uuid NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
   slug text NOT NULL UNIQUE,
   name text NOT NULL,
-  available_stores text[] NOT NULL DEFAULT '{}'::text[],
+  available_stores jsonb NOT NULL DEFAULT '[]'::jsonb,
   pin_hash text,
   staff_pin_hash text,
   device_id text,
@@ -108,7 +108,7 @@ CREATE TABLE IF NOT EXISTS public.members (
   phone text NOT NULL DEFAULT '',
   phone_normalized text NOT NULL DEFAULT '',
   plan text NOT NULL DEFAULT 'Standard Monthly',
-  start_date date NOT NULL DEFAULT ((now() AT TIME ZONE 'Asia/Brunei')::date),
+  start_date date NOT NULL DEFAULT (timezone('Asia/Brunei', now())::date),
   end_date date,
   price numeric(12,2) NOT NULL DEFAULT 0 CHECK (price >= 0),
   registered_business_id uuid REFERENCES public.businesses(id) ON DELETE SET NULL,
@@ -220,20 +220,30 @@ BEGIN
 END;
 $$;
 
-DO $$
-DECLARE
-  tbl text;
-BEGIN
-  FOREACH tbl IN ARRAY ARRAY[
-    'organizations', 'businesses', 'business_integrations',
-    'staff', 'shifts', 'members', 'attendance', 'sales', 'expenses'
-  ]
-  LOOP
-    EXECUTE format('DROP TRIGGER IF EXISTS trg_%I_updated_at ON public.%I;', tbl, tbl);
-    EXECUTE format(
-      'CREATE TRIGGER trg_%I_updated_at BEFORE UPDATE ON public.%I FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();',
-      tbl, tbl
-    );
-  END LOOP;
-END;
-$$;
+DROP TRIGGER IF EXISTS trg_organizations_updated_at ON public.organizations;
+CREATE TRIGGER trg_organizations_updated_at BEFORE UPDATE ON public.organizations FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_businesses_updated_at ON public.businesses;
+CREATE TRIGGER trg_businesses_updated_at BEFORE UPDATE ON public.businesses FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_business_integrations_updated_at ON public.business_integrations;
+CREATE TRIGGER trg_business_integrations_updated_at BEFORE UPDATE ON public.business_integrations FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_staff_updated_at ON public.staff;
+CREATE TRIGGER trg_staff_updated_at BEFORE UPDATE ON public.staff FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_shifts_updated_at ON public.shifts;
+CREATE TRIGGER trg_shifts_updated_at BEFORE UPDATE ON public.shifts FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_members_updated_at ON public.members;
+CREATE TRIGGER trg_members_updated_at BEFORE UPDATE ON public.members FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_attendance_updated_at ON public.attendance;
+CREATE TRIGGER trg_attendance_updated_at BEFORE UPDATE ON public.attendance FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_sales_updated_at ON public.sales;
+CREATE TRIGGER trg_sales_updated_at BEFORE UPDATE ON public.sales FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_expenses_updated_at ON public.expenses;
+CREATE TRIGGER trg_expenses_updated_at BEFORE UPDATE ON public.expenses FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+

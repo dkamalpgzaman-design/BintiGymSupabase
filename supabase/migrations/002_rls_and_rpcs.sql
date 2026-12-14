@@ -326,7 +326,7 @@ BEGIN
     v_org_id,
     v_slug,
     v_clean_name,
-    ARRAY[v_clean_name],
+    jsonb_build_array(v_clean_name),
     extensions.crypt(v_clean_pin, extensions.gen_salt('bf', 10)),
     extensions.crypt(v_clean_pin, extensions.gen_salt('bf', 10))
   )

@@ -5,7 +5,7 @@ CREATE OR REPLACE FUNCTION public.migration_upsert_business_with_pins(
   p_organization_name text,
   p_slug text,
   p_name text,
-  p_available_stores text[] DEFAULT '{}'::text[],
+  p_available_stores jsonb DEFAULT '[]'::jsonb,
   p_pin text DEFAULT NULL,
   p_staff_pin text DEFAULT NULL,
   p_spreadsheet_id text DEFAULT NULL,
@@ -37,7 +37,7 @@ BEGIN
     v_org_id,
     p_slug,
     trim(p_name),
-    coalesce(p_available_stores, ARRAY[trim(p_name)]),
+    coalesce(nullif(p_available_stores, '[]'::jsonb), jsonb_build_array(trim(p_name))),
     v_pin_hash,
     v_staff_pin_hash
   )
@@ -62,8 +62,8 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.migration_upsert_business_with_pins(text, text, text, text, text[], text, text, text, text, text, text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.migration_upsert_business_with_pins(text, text, text, text, text[], text, text, text, text, text, text) TO service_role;
+REVOKE ALL ON FUNCTION public.migration_upsert_business_with_pins(text, text, text, text, jsonb, text, text, text, text, text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.migration_upsert_business_with_pins(text, text, text, text, jsonb, text, text, text, text, text, text) TO service_role;
 
 CREATE OR REPLACE FUNCTION public.migration_upsert_staff_with_pin(
   p_business_id uuid,
