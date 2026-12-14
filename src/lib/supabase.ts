@@ -41,9 +41,14 @@ export function getTerminalAuthSession(): TerminalAuthSession | null {
 
 export function setTerminalAuthSession(session: TerminalAuthSession | null): void {
   activeTerminalSession = session;
-  if (supabaseClientInstance && session?.token) {
+  if (supabaseClientInstance) {
     try {
-      supabaseClientInstance.realtime.setAuth(session.token);
+      // Refresh both manual token and callback-based Realtime auth immediately
+      if (session?.token) {
+        supabaseClientInstance.realtime.setAuth(session.token);
+      } else {
+        supabaseClientInstance.realtime.setAuth();
+      }
     } catch {}
   }
 }
@@ -52,7 +57,7 @@ export function clearTerminalAuthSession(): void {
   activeTerminalSession = null;
   if (supabaseClientInstance) {
     try {
-      supabaseClientInstance.realtime.setAuth(SUPABASE_ANON_KEY);
+      supabaseClientInstance.realtime.setAuth();
     } catch {}
   }
 }
@@ -62,28 +67,29 @@ export function getSupabaseClient(): SupabaseClient | null {
   if (supabaseClientInstance) return supabaseClientInstance;
 
   supabaseClientInstance = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-      detectSessionInUrl: false,
-    },
+    // Provides scoped terminal JWT automatically to PostgREST, RPCs, Edge Functions,
+    // AND Realtime WebSocket joins + 25s heartbeats (falls back to anon key when null).
+    accessToken: async () => getTerminalAuthSession()?.token ?? null,
     realtime: {
       params: {
-        eventsPerSecond: 5,
+        eventsPerSecond: 10,
       },
     },
     global: {
       fetch: async (input, init) => {
-        const headers = new Headers(init?.headers || {});
-        const session = getTerminalAuthSession();
-        // Inject the scoped in-memory terminal JWT for PostgREST / RPC requests
-        // unless the caller already supplied an explicit Authorization header or is calling terminal-auth
-        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        const isAuthFunction = urlStr.includes('/functions/v1/terminal-auth');
-        if (session?.token && !isAuthFunction) {
-          headers.set('Authorization', `Bearer ${session.token}`);
+        const urlStr =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (urlStr.includes('/functions/v1/terminal-auth')) {
+          const headers = new Headers(init?.headers || {});
+          headers.set('apikey', SUPABASE_ANON_KEY);
+          headers.set('Authorization', `Bearer ${SUPABASE_ANON_KEY}`);
+          return fetch(input, { ...init, headers });
         }
-        return fetch(input, { ...init, headers });
+        return fetch(input, init);
       },
     },
   });

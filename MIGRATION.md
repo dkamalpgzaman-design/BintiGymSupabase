@@ -20,6 +20,7 @@ Run all files in `supabase/migrations/` in numeric order inside Supabase SQL Edi
 2. `supabase/migrations/002_rls_and_rpcs.sql` — `FORCE ROW LEVEL SECURITY`, `REVOKE SELECT (pin_hash, staff_pin_hash)`, `list_public_branches()`, and atomic transactional RPCs (`checkin_member_atomic`, `register_member_atomic`, `renew_member_atomic`, `record_walkin_atomic`, `start_shift_atomic`, `end_shift_atomic`, `clear_business_data_to_zero`).
 3. `supabase/migrations/003_staff_rpc.sql` — server-side bcrypt PIN hashing for staff accounts.
 4. `supabase/migrations/004_migration_import_rpc.sql` — `service_role`-only import helpers.
+5. `supabase/migrations/005_realtime_publication.sql` — enables `supabase_realtime` publication + `REPLICA IDENTITY FULL` on `attendance`, `sales`, `expenses`, `shifts`, and `members` for cross-device live sync.
 
 ### Step 2.2 — Configure Edge Function `terminal-auth`
 Deploy `supabase/functions/terminal-auth/index.ts` and set the required server secrets in Supabase Dashboard (**Edge Functions -> Secrets**) or via CLI:
@@ -36,14 +37,15 @@ supabase functions deploy terminal-auth --no-verify-jwt
 
 > **Security Note:** Never prefix `SUPABASE_SERVICE_ROLE_KEY` or `SUPABASE_JWT_SECRET` with `VITE_`. Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` belong in the browser bundle.
 
-### Step 2.3 — Enable Realtime Replication (Selective)
-In **Supabase Dashboard -> Database -> Publications -> `supabase_realtime`**, enable replication ONLY for:
+### Step 2.3 — Verify Realtime Replication (Automated via Migration 005)
+Migration `005_realtime_publication.sql` automatically enables `supabase_realtime` and `REPLICA IDENTITY FULL` for:
 - `attendance`
 - `sales`
 - `expenses`
 - `shifts`
+- `members`
 
-Do **not** broadcast bulk historical tables unnecessarily to keep within the 2M monthly Realtime message limit.
+You can confirm this in **Supabase Dashboard -> Database -> Publications -> `supabase_realtime`**. Do **not** broadcast internal auth tables (`businesses`, `staff`) unnecessarily.
 
 ---
 

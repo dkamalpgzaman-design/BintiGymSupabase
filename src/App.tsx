@@ -23,6 +23,7 @@ import { InstallPrompt } from './components/InstallPrompt';
 import { playSelfCheckinNotificationSound } from './lib/soundNotification';
 import {
   subscribeSupabaseBusiness,
+  triggerLiveSyncRefresh,
   dbCheckInPhone,
   dbCheckInId,
   dbRecordWalkIn,
@@ -1510,6 +1511,7 @@ export function App() {
           onToggleCheckinMode={handleEnterCheckinMode}
           onRefresh={() => {
             setIsRefreshing(true);
+            triggerLiveSyncRefresh(currentStore);
             setTimeout(() => setIsRefreshing(false), 500);
           }}
           onClearNotifications={handleClearNotifications}
@@ -1530,6 +1532,7 @@ export function App() {
           isRefreshing={isRefreshing}
           onRefresh={() => {
             setIsRefreshing(true);
+            triggerLiveSyncRefresh(currentStore);
             setTimeout(() => setIsRefreshing(false), 500);
           }}
         />

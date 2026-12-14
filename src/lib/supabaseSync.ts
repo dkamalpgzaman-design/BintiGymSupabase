@@ -12,6 +12,7 @@ import {
   buildBruneiDateWindowBounds,
   calculateRenewalEndDate,
   computeDashboardFromCollections,
+  computeSyncHealthStatus,
   generateMemberCode,
   getBruneiFormattedTime,
   getBruneiFormattedTime24,
@@ -26,6 +27,7 @@ import {
   normalizeStoreKey,
   parsePTCustomer,
   parseToDate,
+  resolveRealtimeChannelName,
   toIsoTimestampString,
 } from './domain';
 import {
@@ -660,9 +662,26 @@ export async function verifyKioskExitPin(
 }
 
 // =====================================================================
-// Real-Time Subscription (Free-Tier Optimized: Scoped & Deduped)
+// Real-Time Subscription (Free-Tier Optimized: Scoped, Coalesced & Resilient)
 // =====================================================================
 const activeRealtimeChannels = new Map<string, any>();
+const channelLifecycleQueues = new Map<string, Promise<void>>();
+
+function enqueueChannelTask(channelKey: string, task: () => Promise<void>): Promise<void> {
+  const prev = channelLifecycleQueues.get(channelKey) || Promise.resolve();
+  const next = prev.catch(() => {}).then(task);
+  channelLifecycleQueues.set(channelKey, next);
+  return next;
+}
+
+export function triggerLiveSyncRefresh(businessName?: string): void {
+  const targetKey = businessName ? normalizeStoreKey(businessName) : null;
+  activeSubscriptions.forEach((sub) => {
+    if (!targetKey || normalizeStoreKey(sub.businessName) === targetKey) {
+      sub.refresh();
+    }
+  });
+}
 
 export function subscribeSupabaseBusiness(
   businessName: string,
@@ -673,7 +692,9 @@ export function subscribeSupabaseBusiness(
 ) {
   let isUnsubscribed = false;
   const cleanName = (businessName || getStoredBusinessName()).trim();
-  const cleanSlug = normalizeStoreKey(cleanName);
+  const sessionAtInit = getTerminalAuthSession();
+  const channelName = resolveRealtimeChannelName(cleanName, sessionAtInit?.storeSlug);
+  const cleanSlug = channelName.replace(/^branch:/, '');
   const myDeviceId = getDeviceId();
   const activeDate = viewDate || getBruneiTodayIsoDate();
 
@@ -686,6 +707,31 @@ export function subscribeSupabaseBusiness(
   let liveAvailableStores: string[] = [cleanName];
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retryAttempt = 0;
+
+  let realtimeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let realtimeRetryAttempt = 0;
+  let fallbackPollTimer: ReturnType<typeof setInterval> | null = null;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let reloadInFlight: Promise<void> | null = null;
+  let pendingReload = false;
+
+  let realtimeSubscribed = !isSupabaseConfigured();
+  let lastFetchOk = false;
+
+  const notifyStatus = () => {
+    if (isUnsubscribed) return;
+    const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+    const hasSession = Boolean(getTerminalAuthSession());
+    onStatusChange?.(
+      computeSyncHealthStatus({
+        isOnline,
+        isSupabaseConfigured: isSupabaseConfigured(),
+        hasSession,
+        realtimeSubscribed,
+        lastFetchOk,
+      })
+    );
+  };
 
   const emitDashboard = (eventPayload?: SyncEventPayload, isRemote = false) => {
     if (isUnsubscribed) return;
@@ -704,7 +750,7 @@ export function subscribeSupabaseBusiness(
   };
 
   // Helper to load scoped data for the current date window
-  const loadScopedWindow = async () => {
+  const performLoadScopedWindow = async () => {
     if (isUnsubscribed) return;
 
     if (!isSupabaseConfigured()) {
@@ -718,7 +764,9 @@ export function subscribeSupabaseBusiness(
       liveActiveShift = branch.activeShift;
       liveAvailableStores = Object.values(db.stores).map((s) => s.name);
       saveStoredActiveShift(liveActiveShift, cleanName);
-      onStatusChange?.(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'connected');
+      lastFetchOk = true;
+      realtimeSubscribed = true;
+      notifyStatus();
       emitDashboard();
       return;
     }
@@ -728,14 +776,16 @@ export function subscribeSupabaseBusiness(
 
     if (!supabase || !session) {
       // Waiting for terminal PIN login — emit safe empty shell without querying locked RLS tables
-      onStatusChange?.(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'connected');
+      lastFetchOk = true;
+      notifyStatus();
       emitDashboard();
       return;
     }
 
     // In Kiosk mode, skip dashboard financial queries entirely (zero unnecessary egress!)
     if (mode === 'kiosk') {
-      onStatusChange?.('connected');
+      lastFetchOk = true;
+      notifyStatus();
       emitDashboard();
       return;
     }
@@ -840,35 +890,226 @@ export function subscribeSupabaseBusiness(
       }
 
       retryAttempt = 0;
-      onStatusChange?.('connected');
+      lastFetchOk = true;
+      notifyStatus();
       emitDashboard();
     } catch (err) {
       console.warn('Supabase dashboard load error:', err);
-      onStatusChange?.('reconnecting');
+      lastFetchOk = false;
+      notifyStatus();
       if (!isUnsubscribed && retryAttempt < 3) {
         const delay = 1500 * Math.pow(2, retryAttempt++);
-        retryTimer = setTimeout(loadScopedWindow, delay);
+        retryTimer = setTimeout(() => scheduleReload(true), delay);
       }
     }
   };
 
-  const handleOnline = () => {
-    onStatusChange?.('connected');
-    loadScopedWindow();
+  const runLoadScopedWindow = (): Promise<void> => {
+    if (isUnsubscribed) return Promise.resolve();
+    if (reloadInFlight) {
+      pendingReload = true;
+      return reloadInFlight;
+    }
+    reloadInFlight = (async () => {
+      try {
+        await performLoadScopedWindow();
+      } finally {
+        reloadInFlight = null;
+        if (pendingReload && !isUnsubscribed) {
+          pendingReload = false;
+          void runLoadScopedWindow();
+        }
+      }
+    })();
+    return reloadInFlight;
   };
-  const handleOffline = () => onStatusChange?.('offline');
+
+  const scheduleReload = (immediate = false) => {
+    if (isUnsubscribed) return;
+    if (immediate) {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      void runLoadScopedWindow();
+      return;
+    }
+    if (debounceTimer) return;
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      void runLoadScopedWindow();
+    }, 120);
+  };
+
+  let bcListener: ((ev: MessageEvent) => void) | null = null;
+  let realtimeChannel: any = null;
+
+  const stopFallbackPolling = () => {
+    if (fallbackPollTimer) {
+      clearInterval(fallbackPollTimer);
+      fallbackPollTimer = null;
+    }
+  };
+
+  const startFallbackPolling = () => {
+    if (fallbackPollTimer || isUnsubscribed || mode === 'kiosk' || !isSupabaseConfigured()) return;
+    fallbackPollTimer = setInterval(() => {
+      if (isUnsubscribed || realtimeSubscribed) {
+        stopFallbackPolling();
+        return;
+      }
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      scheduleReload(true);
+    }, 10_000);
+  };
+
+  const cleanupChannelTopic = async (supabase: ReturnType<typeof getSupabaseClient>, topicName: string) => {
+    if (!supabase) return;
+    const prevChannel = activeRealtimeChannels.get(topicName);
+    if (prevChannel) {
+      activeRealtimeChannels.delete(topicName);
+      await supabase.removeChannel(prevChannel).catch(() => {});
+    }
+    const realtimeTopic = `realtime:${topicName}`;
+    const stale = supabase
+      .getChannels()
+      .filter((c: any) => c.topic === realtimeTopic);
+    for (const ch of stale) {
+      await supabase.removeChannel(ch).catch(() => {});
+    }
+  };
+
+  const connectRealtime = () => {
+    if (isUnsubscribed || !isSupabaseConfigured()) return;
+    return enqueueChannelTask(channelName, async () => {
+      if (isUnsubscribed) return;
+      const supabase = getSupabaseClient();
+      const session = getTerminalAuthSession();
+      if (!supabase || !session) return;
+
+      try {
+        await supabase.realtime.setAuth(session.token);
+      } catch {}
+
+      await cleanupChannelTopic(supabase, channelName);
+      if (isUnsubscribed) return;
+
+      const ch = supabase.channel(channelName, {
+        config: {
+          broadcast: { self: false, ack: false },
+        },
+      });
+      realtimeChannel = ch;
+      activeRealtimeChannels.set(channelName, ch);
+
+      ch.on('broadcast', { event: 'sync_event' }, ({ payload }: { payload: SyncEventPayload }) => {
+        if (isUnsubscribed || realtimeChannel !== ch || !payload) return;
+        const isRemote = Boolean(payload.deviceId && payload.deviceId !== myDeviceId);
+        if (payload.type === 'membership') {
+          invalidateMembersCache();
+        }
+        scheduleReload(true);
+        emitDashboard(payload, isRemote);
+      });
+
+      if (mode === 'dashboard') {
+        ch.on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'attendance', filter: `business_id=eq.${session.businessId}` },
+          () => {
+            if (!isUnsubscribed && realtimeChannel === ch) scheduleReload(false);
+          }
+        )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'sales', filter: `business_id=eq.${session.businessId}` },
+            () => {
+              if (!isUnsubscribed && realtimeChannel === ch) scheduleReload(false);
+            }
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'expenses', filter: `business_id=eq.${session.businessId}` },
+            () => {
+              if (!isUnsubscribed && realtimeChannel === ch) scheduleReload(false);
+            }
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'shifts', filter: `business_id=eq.${session.businessId}` },
+            () => {
+              if (!isUnsubscribed && realtimeChannel === ch) scheduleReload(false);
+            }
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'members', filter: `organization_id=eq.${session.organizationId}` },
+            () => {
+              if (!isUnsubscribed && realtimeChannel === ch) {
+                invalidateMembersCache();
+                scheduleReload(false);
+              }
+            }
+          );
+      }
+
+      ch.subscribe((status: string, err?: any) => {
+        if (isUnsubscribed || realtimeChannel !== ch) return;
+        if (status === 'SUBSCRIBED') {
+          realtimeSubscribed = true;
+          realtimeRetryAttempt = 0;
+          stopFallbackPolling();
+          notifyStatus();
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          if (err) {
+            console.warn('Supabase Realtime channel warning:', status, err);
+          }
+          realtimeSubscribed = false;
+          notifyStatus();
+          startFallbackPolling();
+          if (!realtimeRetryTimer && !isUnsubscribed) {
+            const delay = Math.min(30_000, 2000 * Math.pow(2, realtimeRetryAttempt++));
+            realtimeRetryTimer = setTimeout(() => {
+              realtimeRetryTimer = null;
+              void connectRealtime();
+            }, delay);
+          }
+        }
+      });
+    });
+  };
+
+  const handleOnline = () => {
+    notifyStatus();
+    scheduleReload(true);
+    if (isSupabaseConfigured() && getTerminalAuthSession() && !realtimeSubscribed && !realtimeRetryTimer) {
+      void connectRealtime();
+    }
+  };
+  const handleOffline = () => {
+    realtimeSubscribed = false;
+    notifyStatus();
+  };
+  const handleVisibilityOrFocus = () => {
+    if (isUnsubscribed) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    scheduleReload(true);
+    if (isSupabaseConfigured() && getTerminalAuthSession() && !realtimeSubscribed && !realtimeRetryTimer) {
+      void connectRealtime();
+    }
+  };
 
   if (typeof window !== 'undefined') {
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
   }
 
   // Initial load
-  loadScopedWindow();
-
-  // Setup Realtime / Broadcast listeners
-  let bcListener: ((ev: MessageEvent) => void) | null = null;
-  let realtimeChannel: any = null;
+  scheduleReload(true);
 
   if (!isSupabaseConfigured()) {
     const bc = getPreviewChannel();
@@ -877,7 +1118,10 @@ export function subscribeSupabaseBusiness(
         const payload = ev.data as { storeSlug?: string; event?: SyncEventPayload };
         if (payload?.storeSlug === cleanSlug && payload?.event) {
           const isRemote = Boolean(payload.event.deviceId && payload.event.deviceId !== myDeviceId);
-          loadScopedWindow();
+          if (payload.event.type === 'membership') {
+            invalidateMembersCache();
+          }
+          scheduleReload(true);
           if (isRemote) {
             emitDashboard(payload.event, true);
           }
@@ -886,74 +1130,13 @@ export function subscribeSupabaseBusiness(
       bc.addEventListener('message', bcListener);
     }
   } else {
-    const supabase = getSupabaseClient();
-    const session = getTerminalAuthSession();
-    if (supabase && session) {
-      const channelName = `branch:${cleanSlug}`;
-      // Dedup any stale channel with same key
-      const prevChannel = activeRealtimeChannels.get(channelName);
-      if (prevChannel) {
-        supabase.removeChannel(prevChannel).catch(() => {});
-        activeRealtimeChannels.delete(channelName);
-      }
-
-      realtimeChannel = supabase.channel(channelName);
-      realtimeChannel.on('broadcast', { event: 'sync_event' }, ({ payload }: { payload: SyncEventPayload }) => {
-        if (isUnsubscribed || !payload) return;
-        const isRemote = Boolean(payload.deviceId && payload.deviceId !== myDeviceId);
-        if (payload.type === 'membership') {
-          invalidateMembersCache();
-        }
-        loadScopedWindow();
-        emitDashboard(payload, isRemote);
-      });
-
-      if (mode === 'dashboard') {
-        realtimeChannel
-          .on(
-            'postgres_changes',
-            { event: '*', schema: 'public', table: 'attendance', filter: `business_id=eq.${session.businessId}` },
-            () => {
-              if (!isUnsubscribed) loadScopedWindow();
-            }
-          )
-          .on(
-            'postgres_changes',
-            { event: '*', schema: 'public', table: 'sales', filter: `business_id=eq.${session.businessId}` },
-            () => {
-              if (!isUnsubscribed) loadScopedWindow();
-            }
-          )
-          .on(
-            'postgres_changes',
-            { event: '*', schema: 'public', table: 'expenses', filter: `business_id=eq.${session.businessId}` },
-            () => {
-              if (!isUnsubscribed) loadScopedWindow();
-            }
-          )
-          .on(
-            'postgres_changes',
-            { event: '*', schema: 'public', table: 'shifts', filter: `business_id=eq.${session.businessId}` },
-            () => {
-              if (!isUnsubscribed) loadScopedWindow();
-            }
-          );
-      }
-
-      realtimeChannel.subscribe((status: string) => {
-        if (isUnsubscribed) return;
-        if (status === 'SUBSCRIBED') onStatusChange?.('connected');
-        else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') onStatusChange?.('reconnecting');
-      });
-
-      activeRealtimeChannels.set(channelName, realtimeChannel);
-    }
+    void connectRealtime();
   }
 
   const subscriptionObj: ActiveSubscription = {
     businessName: cleanName,
     refresh: () => {
-      loadScopedWindow();
+      scheduleReload(true);
     },
     updateMembers: (updater) => {
       liveMembers = updater(liveMembers);
@@ -966,18 +1149,33 @@ export function subscribeSupabaseBusiness(
     isUnsubscribed = true;
     activeSubscriptions.delete(subscriptionObj);
     if (retryTimer) clearTimeout(retryTimer);
+    if (realtimeRetryTimer) clearTimeout(realtimeRetryTimer);
+    if (debounceTimer) clearTimeout(debounceTimer);
+    stopFallbackPolling();
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     }
     if (bcListener) {
       getPreviewChannel()?.removeEventListener('message', bcListener);
     }
-    if (realtimeChannel && isSupabaseConfigured()) {
-      const supabase = getSupabaseClient();
-      const channelName = `branch:${cleanSlug}`;
-      activeRealtimeChannels.delete(channelName);
-      supabase?.removeChannel(realtimeChannel).catch(() => {});
+    if (isSupabaseConfigured()) {
+      const channelToRemove = realtimeChannel;
+      realtimeChannel = null;
+      void enqueueChannelTask(channelName, async () => {
+        const supabase = getSupabaseClient();
+        if (!supabase) return;
+        if (channelToRemove) {
+          if (activeRealtimeChannels.get(channelName) === channelToRemove) {
+            activeRealtimeChannels.delete(channelName);
+          }
+          await supabase.removeChannel(channelToRemove).catch(() => {});
+        }
+      });
     }
   };
 }
@@ -1003,15 +1201,29 @@ export async function dbBroadcastEvent(businessName: string, event: SyncEventPay
     return;
   }
 
-  const channel = activeRealtimeChannels.get(`branch:${normalizeStoreKey(businessName)}`);
+  const session = getTerminalAuthSession();
+  const channelKey = resolveRealtimeChannelName(businessName, session?.storeSlug);
+  const channel = activeRealtimeChannels.get(channelKey);
   if (channel) {
-    channel
-      .send({
+    try {
+      const status = await channel.send({
         type: 'broadcast',
         event: 'sync_event',
         payload,
-      })
-      .catch(() => {});
+      });
+      if (status === 'ok') return;
+    } catch {}
+  }
+
+  // Fallback: send via temporary channel REST API if subscription channel wasn't ready yet
+  const supabase = getSupabaseClient();
+  if (supabase && session) {
+    try {
+      await supabase.realtime.setAuth(session.token);
+      const tempChannel = supabase.channel(channelKey);
+      await tempChannel.httpSend('sync_event', payload);
+      await supabase.removeChannel(tempChannel).catch(() => {});
+    } catch {}
   }
 }
 
@@ -2002,15 +2214,22 @@ export async function dbDeleteSale(businessName: string, saleData: any) {
     );
     savePreviewDb(db);
     emitAllInMemory(businessName);
-    return;
+  } else {
+    if (!saleData.id) return;
+    const { supabase, session } = requireSupabaseContext();
+    await withBoundedRetry(async () => {
+      const { error } = await supabase.from('sales').delete().eq('id', saleData.id).eq('business_id', session.businessId);
+      if (error) throw error;
+    });
+    emitAllInMemory(businessName);
   }
-  if (!saleData.id) return;
-  const { supabase, session } = requireSupabaseContext();
-  await withBoundedRetry(async () => {
-    const { error } = await supabase.from('sales').delete().eq('id', saleData.id).eq('business_id', session.businessId);
-    if (error) throw error;
+
+  dbBroadcastEvent(businessName, {
+    type: 'pos',
+    title: '🗑️ Sale Record Removed',
+    message: `Removed sale: ${saleData.customer || 'Transaction'}`,
+    timestamp: getBruneiFormattedTime(new Date(), true),
   });
-  emitAllInMemory(businessName);
 }
 
 export async function dbDeleteAttendance(businessName: string, attData: any) {
@@ -2022,15 +2241,22 @@ export async function dbDeleteAttendance(businessName: string, attData: any) {
     );
     savePreviewDb(db);
     emitAllInMemory(businessName);
-    return;
+  } else {
+    if (!attData.id) return;
+    const { supabase, session } = requireSupabaseContext();
+    await withBoundedRetry(async () => {
+      const { error } = await supabase.from('attendance').delete().eq('id', attData.id).eq('business_id', session.businessId);
+      if (error) throw error;
+    });
+    emitAllInMemory(businessName);
   }
-  if (!attData.id) return;
-  const { supabase, session } = requireSupabaseContext();
-  await withBoundedRetry(async () => {
-    const { error } = await supabase.from('attendance').delete().eq('id', attData.id).eq('business_id', session.businessId);
-    if (error) throw error;
+
+  dbBroadcastEvent(businessName, {
+    type: 'checkin',
+    title: '🗑️ Check-In Record Removed',
+    message: `Removed check-in: ${attData.name || 'Guest'}`,
+    timestamp: getBruneiFormattedTime(new Date(), true),
   });
-  emitAllInMemory(businessName);
 }
 
 export async function dbDeleteExpense(businessName: string, expData: any) {
@@ -2042,15 +2268,22 @@ export async function dbDeleteExpense(businessName: string, expData: any) {
     );
     savePreviewDb(db);
     emitAllInMemory(businessName);
-    return;
+  } else {
+    if (!expData.id) return;
+    const { supabase, session } = requireSupabaseContext();
+    await withBoundedRetry(async () => {
+      const { error } = await supabase.from('expenses').delete().eq('id', expData.id).eq('business_id', session.businessId);
+      if (error) throw error;
+    });
+    emitAllInMemory(businessName);
   }
-  if (!expData.id) return;
-  const { supabase, session } = requireSupabaseContext();
-  await withBoundedRetry(async () => {
-    const { error } = await supabase.from('expenses').delete().eq('id', expData.id).eq('business_id', session.businessId);
-    if (error) throw error;
+
+  dbBroadcastEvent(businessName, {
+    type: 'expense',
+    title: '🗑️ Expense Record Removed',
+    message: `Removed expense: ${expData.description || expData.category || 'Expense'}`,
+    timestamp: getBruneiFormattedTime(new Date(), true),
   });
-  emitAllInMemory(businessName);
 }
 
 // =====================================================================

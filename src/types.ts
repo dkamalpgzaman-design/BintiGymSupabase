@@ -89,6 +89,7 @@ export interface DashboardData {
   couponOut?: number;
   ptDetails: PTDetail[];
   viewDate: string; // YYYY-MM-DD
+  lastSyncedAt?: number;
   store?: GymDataStore;
 }
 

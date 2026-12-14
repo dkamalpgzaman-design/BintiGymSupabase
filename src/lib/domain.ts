@@ -517,6 +517,33 @@ export function computeDashboardFromCollections(
     couponOut,
     ptDetails,
     viewDate: targetDateStr,
+    lastSyncedAt: Date.now(),
     store: storeData,
   };
+}
+
+export function resolveRealtimeChannelName(
+  businessName: string,
+  sessionStoreSlug?: string | null
+): string {
+  const canonicalSlug = (sessionStoreSlug || '').trim().toLowerCase();
+  const slug = canonicalSlug || normalizeStoreKey(businessName);
+  return `branch:${slug}`;
+}
+
+export function computeSyncHealthStatus(params: {
+  isOnline: boolean;
+  isSupabaseConfigured: boolean;
+  hasSession: boolean;
+  realtimeSubscribed: boolean;
+  lastFetchOk: boolean;
+}): 'connected' | 'reconnecting' | 'offline' {
+  if (!params.isOnline) return 'offline';
+  if (!params.isSupabaseConfigured || !params.hasSession) {
+    return params.lastFetchOk ? 'connected' : 'reconnecting';
+  }
+  if (params.realtimeSubscribed && params.lastFetchOk) {
+    return 'connected';
+  }
+  return 'reconnecting';
 }

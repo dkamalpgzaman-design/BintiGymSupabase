@@ -125,14 +125,15 @@ export const MemberRegistrationTab: React.FC<MemberRegistrationTabProps> = ({
     loadMembersPage(false);
   }, [loadMembersPage]);
 
-  // Refresh current page silently when parent member list mutates
-  const parentMembersLen = data.members?.length || 0;
+  // Refresh current page silently when parent sync emits after a membership cache invalidation
+  const lastSyncRef = React.useRef<number | undefined>(data.lastSyncedAt);
   useEffect(() => {
-    if (parentMembersLen > 0 && pagedMembers.length > 0) {
+    if (data.lastSyncedAt && data.lastSyncedAt !== lastSyncRef.current) {
+      lastSyncRef.current = data.lastSyncedAt;
       loadMembersPage(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [parentMembersLen]);
+  }, [data.lastSyncedAt]);
 
   // Active list rendered in current view
   const effectiveMembers = filterView === 'duplicates' ? allMembersForDups : pagedMembers;

@@ -4,6 +4,7 @@ import {
   buildBruneiDateWindowBounds,
   calculateRenewalEndDate,
   computeDashboardFromCollections,
+  computeSyncHealthStatus,
   generateMemberCode,
   getMemberStatus,
   getPhoneQueryVariants,
@@ -13,6 +14,7 @@ import {
   normalizePhoneNumber,
   normalizeStoreKey,
   parsePTCustomer,
+  resolveRealtimeChannelName,
 } from './domain';
 
 test('normalizeStoreKey creates predictable SQL-safe slugs', () => {
@@ -106,4 +108,53 @@ test('computeDashboardFromCollections aggregates revenue, expenses, payment chan
   assert.equal(dash.expiringCount, 1);
   assert.equal(dash.ptDetails.length, 1);
   assert.equal(dash.ptDetails[0].trainer, 'Alex');
+});
+
+test('resolveRealtimeChannelName prefers canonical session slug and normalizes display names', () => {
+  assert.equal(resolveRealtimeChannelName('Binti Gym', 'binti_gym'), 'branch:binti_gym');
+  assert.equal(resolveRealtimeChannelName('Binti Gym!', null), 'branch:binti_gym_');
+  assert.equal(resolveRealtimeChannelName('Binti Gym', 'KIULAP_BRANCH'), 'branch:kiulap_branch');
+});
+
+test('computeSyncHealthStatus accurately reflects network, session, and realtime WebSocket state', () => {
+  assert.equal(
+    computeSyncHealthStatus({
+      isOnline: false,
+      isSupabaseConfigured: true,
+      hasSession: true,
+      realtimeSubscribed: true,
+      lastFetchOk: true,
+    }),
+    'offline'
+  );
+  assert.equal(
+    computeSyncHealthStatus({
+      isOnline: true,
+      isSupabaseConfigured: true,
+      hasSession: true,
+      realtimeSubscribed: false,
+      lastFetchOk: true,
+    }),
+    'reconnecting'
+  );
+  assert.equal(
+    computeSyncHealthStatus({
+      isOnline: true,
+      isSupabaseConfigured: true,
+      hasSession: true,
+      realtimeSubscribed: true,
+      lastFetchOk: true,
+    }),
+    'connected'
+  );
+  assert.equal(
+    computeSyncHealthStatus({
+      isOnline: true,
+      isSupabaseConfigured: false,
+      hasSession: false,
+      realtimeSubscribed: false,
+      lastFetchOk: true,
+    }),
+    'connected'
+  );
 });
