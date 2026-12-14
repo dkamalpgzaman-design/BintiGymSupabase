@@ -1,0 +1,10 @@
+node_modules/
+build/
+dist/
+coverage/
+migration-backup/
+.playwright-cli/
+.DS_Store
+*.log
+.env*
+!.env.example

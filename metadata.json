@@ -1,0 +1,8 @@
+{
+  "name": "Binti Gym Supabase",
+  "description": "Comprehensive gym management system, staff POS terminal, member check-ins, class passes, PT management, and financial summaries.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
